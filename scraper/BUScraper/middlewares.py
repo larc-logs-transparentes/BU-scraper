@@ -3,6 +3,9 @@
 # See documentation in:
 # https://docs.scrapy.org/en/latest/topics/spider-middleware.html
 
+import logging
+import time
+
 from scrapy import signals
 
 # useful for handling different item types with a single interface
@@ -101,3 +104,35 @@ class BuscraperDownloaderMiddleware:
 
     def spider_opened(self, spider):
         spider.logger.info("Spider opened: %s" % spider.name)
+
+
+
+class BloqueioTSEMiddleware:
+    """
+    O TSE bloqueia o IP por alguns minutos quando recebe requisicoes demais.
+    Se vierem varios 403/429 seguidos, pausa tudo por 11 minutos e refaz a requisicao.
+    """
+    LIMITE_SEGUIDOS = 5
+    PAUSA_SEGUNDOS = 660
+    MAX_TENTATIVAS = 3
+
+    def __init__(self):
+        self.seguidos = 0
+
+    def process_response(self, request, response):
+        if response.status in (403, 429):
+            self.seguidos += 1
+            if self.seguidos >= self.LIMITE_SEGUIDOS:
+                logging.getLogger(__name__).warning(
+                    f"HTTP {response.status} repetido: o TSE provavelmente bloqueou o IP. "
+                    f"Pausando {self.PAUSA_SEGUNDOS // 60} minutos..."
+                )
+                time.sleep(self.PAUSA_SEGUNDOS)
+                self.seguidos = 0
+                tentativas = request.meta.get("bloqueio_tentativas", 0)
+                if tentativas < self.MAX_TENTATIVAS:
+                    meta = dict(request.meta, bloqueio_tentativas=tentativas + 1)
+                    return request.replace(dont_filter=True, meta=meta)
+        elif response.status in (200, 404):
+            self.seguidos = 0
+        return response

@@ -31,7 +31,8 @@ services:
       - DADOS_DIR=/dados
     volumes:
       - ./scraper:/app
-      - ./dados:/dados
+      - ${DADOS_HOST_DIR:-./dados}:/dados
+      - ./dados_download:/dados_download
     entrypoint: python main.py
     stdin_open: true
     tty: true

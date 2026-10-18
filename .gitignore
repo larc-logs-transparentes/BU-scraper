@@ -162,3 +162,9 @@ cython_debug/
 #.idea/
 dados/BUs
 dados/json_index
+
+
+dados.tar.gz
+mongo/dados.tar.gz.parte_aa
+mongo/dados.tar.gz.parte_ab
+mongo/dados.tar.gz
