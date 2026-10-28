@@ -40,14 +40,8 @@ def parser() -> argparse.ArgumentParser:
             "--output",
             type=Path,
             default=Path(os.getenv("DADOS_DIR", "./dados")),
-            help="Diretório de dados (padrão: $DADOS_DIR ou ./dados)",
+            help="Diretório de dados e do catálogo SQLite (padrão: $DADOS_DIR ou ./dados)",
         )
-        child.add_argument(
-            "--mongo",
-            default=os.getenv("MONGO_HOST", "mongodb://localhost:27017/"),
-            help="URI do MongoDB (padrão: $MONGO_HOST ou mongodb://localhost:27017/)",
-        )
-        child.add_argument("--db", default="bu", help="Banco do MongoDB (padrão: bu)")
         child.add_argument("--uf", action="append", default=[], help="Repita para várias UFs")
         child.add_argument("--municipio", help="Código TSE do município (até 5 dígitos)")
         child.add_argument("--zona", help="Zona eleitoral (até 4 dígitos)")
@@ -94,8 +88,6 @@ def main() -> int:
             common = {
                 "output": arguments.output.expanduser().resolve(),
                 "session": session_name(arguments.dir),
-                "mongo_uri": arguments.mongo,
-                "mongo_db": arguments.db,
             }
             if arguments.command == "download":
                 settings = Settings(

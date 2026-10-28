@@ -1,4 +1,4 @@
-"""Descobre cm/cs/aux de um pleito e baixa os arquivos publicados, registrando no Mongo."""
+"""Descobre cm/cs/aux de um pleito e baixa os arquivos publicados no catálogo SQLite."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from pymongo import UpdateOne
 
 from .models import (
     CircuitOpen,
@@ -31,6 +29,39 @@ from .models import (
 )
 from .network import HTTPClient, HTTPFailure
 from .store import Store, utc_now
+
+SECAO_UPSERT = """
+INSERT INTO secoes(sessao,pleito,uf,municipio,zona,secao,municipio_nome,secao_principal,
+ agregada,secoes_agregadas,data_publicacao,hora_publicacao,aux_url,aux_status,execucao)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(sessao,uf,municipio,zona,secao) DO UPDATE SET
+ pleito=excluded.pleito, municipio_nome=excluded.municipio_nome,
+ secao_principal=excluded.secao_principal, agregada=excluded.agregada,
+ secoes_agregadas=excluded.secoes_agregadas, data_publicacao=excluded.data_publicacao,
+ hora_publicacao=excluded.hora_publicacao, aux_url=excluded.aux_url,
+ aux_status=excluded.aux_status, execucao=excluded.execucao, ultimo_erro=NULL
+"""
+SECAO_STATUS = """
+UPDATE secoes SET aux_status=?, ultimo_erro=?, aux_idg=?, situacao=?
+WHERE sessao=? AND uf=? AND municipio=? AND zona=? AND secao=?
+"""
+ARQUIVO_UPSERT = """
+INSERT INTO arquivos(sessao,pleito,uf,municipio,zona,secao,hash,arquivo,tipo,url,path,
+ caminho_relativo,timestamp,status,tamanho,sha256,etag,last_modified,tentativas,baixado_em)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(sessao,uf,municipio,zona,secao,hash,arquivo) DO UPDATE SET
+ pleito=excluded.pleito, tipo=excluded.tipo, url=excluded.url, path=excluded.path,
+ caminho_relativo=excluded.caminho_relativo, timestamp=excluded.timestamp,
+ status=excluded.status, tamanho=excluded.tamanho, sha256=excluded.sha256,
+ etag=excluded.etag, last_modified=excluded.last_modified, tentativas=excluded.tentativas,
+ baixado_em=excluded.baixado_em, invalido=0, ultimo_erro=NULL
+"""
+METADADO_UPSERT = """
+INSERT INTO metadados(url,relative_path,sha256,etag,last_modified,verificado_em)
+VALUES (?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+ relative_path=excluded.relative_path, sha256=excluded.sha256, etag=excluded.etag,
+ last_modified=excluded.last_modified, verificado_em=excluded.verificado_em
+"""
 
 LOG = logging.getLogger(__name__)
 
@@ -93,6 +124,14 @@ def section_key(section: dict) -> dict:
     return {key: section[key] for key in ("uf", "municipio", "zona", "secao")}
 
 
+def key_values(key: dict) -> tuple:
+    return (key["uf"], key["municipio"], key["zona"], key["secao"])
+
+
+def dump_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 class Collector:
     def __init__(self, settings: Settings, filters: Filters, store: Store, client: HTTPClient):
         self.settings = settings
@@ -110,7 +149,8 @@ class Collector:
     # --- metadados ---------------------------------------------------------------------------
 
     async def metadata(self, url: str) -> Metadata:
-        cached = await self.store.find_one("metadata", {"url": url})
+        rows = await self.store.query("SELECT * FROM metadados WHERE url=?", (url,))
+        cached = rows[0] if rows else None
         body = None
         headers = {}
         if cached:
@@ -133,8 +173,7 @@ class Collector:
                 raise DownloadError(f"HTTP 304 sem documento em cache válido: {url}")
             data = decode_metadata(body, url)
             await self.store.write(
-                "metadata",
-                [UpdateOne({"url": url}, {"$set": {"verificado_em": utc_now()}})],
+                "UPDATE metadados SET verificado_em=? WHERE url=?", (utc_now(), url)
             )
             return Metadata(data, cached["relative_path"])
         assert response.body is not None and response.sha256 is not None
@@ -149,22 +188,15 @@ class Collector:
             await saving
             raise
         await self.store.write(
-            "metadata",
-            [
-                UpdateOne(
-                    {"url": url},
-                    {
-                        "$set": {
-                            "relative_path": str(relative),
-                            "sha256": response.sha256,
-                            "etag": response.headers.get("etag"),
-                            "last_modified": response.headers.get("last-modified"),
-                            "verificado_em": utc_now(),
-                        }
-                    },
-                    upsert=True,
-                )
-            ],
+            METADADO_UPSERT,
+            (
+                url,
+                str(relative),
+                response.sha256,
+                response.headers.get("etag"),
+                response.headers.get("last-modified"),
+                utc_now(),
+            ),
         )
         return Metadata(data, str(relative))
 
@@ -250,7 +282,7 @@ class Collector:
             raise DownloadError(
                 "A configuração de seções traz um identificador de pleito diferente"
             )
-        operations: list[UpdateOne] = []
+        rows: list[tuple] = []
         for area in data["abr"]:
             state = state_code(area["cd"])
             if state != expected_state:
@@ -301,35 +333,32 @@ class Collector:
                             "zona": zone_code,
                             "secao": number,
                         }
-                        operations.append(
-                            UpdateOne(
-                                record,
-                                {
-                                    "$set": {
-                                        "pleito": self.settings.poll,
-                                        "municipio_nome": municipality.get("nm"),
-                                        "secao_principal": principal,
-                                        "agregada": aggregated,
-                                        "secoes_agregadas": [
-                                            padded(n, 4) for n in section.get("nsa", [])
-                                        ],
-                                        "data_publicacao": section.get("da"),
-                                        "hora_publicacao": section.get("ha"),
-                                        "aux_url": aux_url,
-                                        "aux_status": status,
-                                        "execucao": self.run_id,
-                                    }
-                                },
-                                upsert=True,
+                        rows.append(
+                            (
+                                self.store.sessao,
+                                self.settings.poll,
+                                state,
+                                code,
+                                zone_code,
+                                number,
+                                municipality.get("nm"),
+                                principal,
+                                int(aggregated),
+                                dump_json([padded(n, 4) for n in section.get("nsa", [])]),
+                                section.get("da"),
+                                section.get("ha"),
+                                aux_url,
+                                status,
+                                self.run_id,
                             )
                         )
-                        if len(operations) >= LOTE_SECOES:
-                            await self.store.write("sections", operations)
-                            operations = []
+                        if len(rows) >= LOTE_SECOES:
+                            await self.store.write(SECAO_UPSERT, rows=rows)
+                            rows = []
                         if status == "pendente":
                             yield {**record, "aux_url": aux_url}
-        if operations:
-            await self.store.write("sections", operations)
+        if rows:
+            await self.store.write(SECAO_UPSERT, rows=rows)
 
     # --- coleta ------------------------------------------------------------------------------
 
@@ -341,25 +370,33 @@ class Collector:
         try:
             document = await self.metadata(section["aux_url"])
             files = self.list_files(section, document.data)
-            existing = {
-                (d.get("hash"), d.get("arquivo")): d
-                for d in await self.store.find("files", {**key, "hash": {"$exists": True}})
-            }
+            found = await self.store.query(
+                "SELECT hash,arquivo,sha256,tamanho,invalido FROM arquivos "
+                "WHERE sessao=? AND uf=? AND municipio=? AND zona=? AND secao=?",
+                (self.store.sessao, *key_values(key)),
+            )
+            existing = {(d["hash"], d["arquivo"]): d for d in found}
             failure = None
             for info in files:
                 error = await self.collect_file(info, existing.get((info["hash"], info["arquivo"])))
                 failure = failure or error
-            update = {"aux_status": "falha" if failure else "disponivel", "ultimo_erro": failure}
-            update.update(
-                {"aux_idg": document.data.get("idg"), "situacao": document.data.get("st")}
+            await self.store.write(
+                SECAO_STATUS,
+                (
+                    "falha" if failure else "disponivel",
+                    failure,
+                    document.data.get("idg"),
+                    document.data.get("st"),
+                    self.store.sessao,
+                    *key_values(key),
+                ),
             )
-            await self.store.write("sections", [UpdateOne(key, {"$set": update})])
             self.auxiliaries += 1
         except ERROS_RECUPERAVEIS as error:
             self.errors += 1
             await self.store.write(
-                "sections",
-                [UpdateOne(key, {"$set": {"aux_status": "falha", "ultimo_erro": str(error)}})],
+                SECAO_STATUS,
+                ("falha", str(error), None, None, self.store.sessao, *key_values(key)),
             )
             LOG.error("Auxiliar falhou: %s: %s", section["aux_url"], error)
             if isinstance(error, CircuitOpen):
@@ -370,7 +407,8 @@ class Collector:
         files = []
         for receipt in data["hashes"]:
             receipt_hash = safe_component(receipt["hash"])
-            timestamp = parse_timestamp(receipt.get("dr"), receipt.get("hr"))
+            moment = parse_timestamp(receipt.get("dr"), receipt.get("hr"))
+            timestamp = moment.strftime("%Y-%m-%d %H:%M:%S") if moment else None
             for file in receipt["arq"]:
                 if file["tp"] not in self.settings.types:
                     continue
@@ -402,10 +440,10 @@ class Collector:
     async def collect_file(self, info: dict, existing: dict | None) -> str | None:
         """Baixa um arquivo; devolve a mensagem de erro, ou None se concluído ou já presente."""
         path = self.settings.output / info["relative"]
-        if existing and existing.get("sha256") and not existing.get("invalido"):
+        if existing and existing["sha256"] and not existing["invalido"]:
             try:
                 size = await asyncio.to_thread(lambda: path.stat().st_size)
-                if size == existing.get("tamanho"):
+                if size == existing["tamanho"]:
                     self.skipped += 1
                     return None
             except FileNotFoundError:
@@ -418,33 +456,30 @@ class Collector:
             if isinstance(error, CircuitOpen):
                 raise
             return str(error)
-        key = {k: info[k] for k in ("uf", "municipio", "zona", "secao", "hash", "arquivo")}
         await self.store.write(
-            "files",
-            [
-                UpdateOne(
-                    key,
-                    {
-                        "$set": {
-                            "path": str(path),
-                            "caminho_relativo": str(info["relative"]),
-                            "url": info["url"],
-                            "timestamp": info["timestamp"],
-                            "status": info["status"],
-                            "pleito": self.settings.poll,
-                            "tipo": info["tipo"],
-                            "tamanho": response.size,
-                            "sha256": response.sha256,
-                            "etag": response.headers.get("etag"),
-                            "last_modified": response.headers.get("last-modified"),
-                            "tentativas": response.attempts,
-                            "baixado_em": utc_now(),
-                        },
-                        "$unset": {"invalido": ""},
-                    },
-                    upsert=True,
-                )
-            ],
+            ARQUIVO_UPSERT,
+            (
+                self.store.sessao,
+                self.settings.poll,
+                info["uf"],
+                info["municipio"],
+                info["zona"],
+                info["secao"],
+                info["hash"],
+                info["arquivo"],
+                info["tipo"],
+                info["url"],
+                str(path),
+                str(info["relative"]),
+                info["timestamp"],
+                info["status"],
+                response.size,
+                response.sha256,
+                response.headers.get("etag"),
+                response.headers.get("last-modified"),
+                response.attempts,
+                utc_now(),
+            ),
         )
         self.completed += 1
         return None

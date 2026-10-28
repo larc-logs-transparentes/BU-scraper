@@ -1,20 +1,14 @@
-"""Espelho HTTP local do TSE, com estado de publicação mutável, e um MongoDB de teste."""
+"""Espelho HTTP local do TSE, com estado de publicação mutável."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
-import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
 
 import pytest
 from aiohttp import web
-from pymongo import MongoClient
-from pymongo.errors import PyMongoError
-
-MONGO_URI = os.getenv("BU_TEST_MONGO", "mongodb://localhost:27017/")
 
 
 @asynccontextmanager
@@ -159,24 +153,3 @@ async def mirror():
     async with serve(fixture.handler) as url:
         fixture.url = url
         yield fixture
-
-
-@pytest.fixture(scope="session")
-def mongo_uri():
-    try:
-        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=1500)
-        client.admin.command("ping")
-        client.close()
-    except PyMongoError:
-        pytest.skip(f"MongoDB de teste indisponível em {MONGO_URI} (defina BU_TEST_MONGO)")
-    return MONGO_URI
-
-
-@pytest.fixture
-def mongo_db(mongo_uri):
-    """Banco exclusivo por teste, removido ao final."""
-    name = f"bu_test_{uuid.uuid4().hex[:10]}"
-    yield name
-    client = MongoClient(mongo_uri)
-    client.drop_database(name)
-    client.close()

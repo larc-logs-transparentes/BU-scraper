@@ -1,12 +1,12 @@
-"""Catálogo no MongoDB com um único escritor em lote e leitores assíncronos.
+"""Catálogo SQLite com um único escritor em lote e leitores paginados.
 
-Coleções do banco ``bu`` (``<sessao>`` é o nome informado em ``--dir``):
+O arquivo ``catalogo.sqlite3`` fica no diretório de dados. Todas as tabelas levam a coluna
+``sessao`` (o valor de ``--dir``), então várias sessões convivem no mesmo catálogo:
 
-- ``<sessao>``: arquivos completos, no formato histórico (``arquivo``, ``path``, ``url``,
-  ``timestamp``, ``status``) mais os campos de localização e integridade.
-- ``<sessao>_secoes``: estado de cada seção (aux publicado, falha, agregada).
-- ``<sessao>_metadados``: documentos JSON de origem, com ETag para requisições condicionais.
-- ``<sessao>_execucoes``: histórico das execuções.
+- ``arquivos``: arquivos completos, com localização, recebimento no TSE e integridade.
+- ``secoes``: estado de cada seção (aux publicado, falha, agregada, não publicada).
+- ``metadados``: documentos JSON de origem, com ETag para requisições condicionais.
+- ``execucoes``: histórico das execuções.
 """
 
 from __future__ import annotations
@@ -14,21 +14,54 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
+import sqlite3
 from collections.abc import AsyncIterator, Iterable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-
-from pymongo import ASCENDING, AsyncMongoClient
-from pymongo.errors import PyMongoError
 
 from .models import DownloadError, Filters, Settings
 
 LOTE_MAXIMO = 256
 
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS execucoes (
+    id TEXT PRIMARY KEY, sessao TEXT NOT NULL, inicio TEXT NOT NULL, fim TEXT,
+    status TEXT NOT NULL, pleito TEXT NOT NULL, tipos TEXT NOT NULL, filtros TEXT NOT NULL,
+    detalhes TEXT
+);
+CREATE TABLE IF NOT EXISTS metadados (
+    url TEXT PRIMARY KEY, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL,
+    etag TEXT, last_modified TEXT, verificado_em TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS secoes (
+    id INTEGER PRIMARY KEY, sessao TEXT NOT NULL, pleito TEXT NOT NULL,
+    uf TEXT NOT NULL, municipio TEXT NOT NULL, zona TEXT NOT NULL, secao TEXT NOT NULL,
+    municipio_nome TEXT, secao_principal TEXT NOT NULL, agregada INTEGER NOT NULL,
+    secoes_agregadas TEXT NOT NULL, data_publicacao TEXT, hora_publicacao TEXT,
+    aux_url TEXT, aux_status TEXT NOT NULL, aux_idg TEXT, situacao TEXT, ultimo_erro TEXT,
+    execucao TEXT NOT NULL,
+    UNIQUE (sessao, uf, municipio, zona, secao)
+);
+CREATE TABLE IF NOT EXISTS arquivos (
+    id INTEGER PRIMARY KEY, sessao TEXT NOT NULL, pleito TEXT NOT NULL,
+    uf TEXT NOT NULL, municipio TEXT NOT NULL, zona TEXT NOT NULL, secao TEXT NOT NULL,
+    hash TEXT NOT NULL, arquivo TEXT NOT NULL, tipo TEXT NOT NULL, url TEXT NOT NULL,
+    path TEXT NOT NULL, caminho_relativo TEXT NOT NULL,
+    timestamp TEXT, status TEXT,
+    tamanho INTEGER NOT NULL, sha256 TEXT NOT NULL, etag TEXT, last_modified TEXT,
+    tentativas INTEGER NOT NULL DEFAULT 1, baixado_em TEXT NOT NULL,
+    invalido INTEGER NOT NULL DEFAULT 0, ultimo_erro TEXT,
+    UNIQUE (sessao, uf, municipio, zona, secao, hash, arquivo)
+);
+CREATE INDEX IF NOT EXISTS arquivos_timestamp ON arquivos(sessao, timestamp);
+CREATE INDEX IF NOT EXISTS arquivos_secao ON arquivos(sessao, uf, municipio, zona, secao);
+PRAGMA user_version = 1;
+"""
 
-def utc_now() -> datetime:
-    return datetime.now(UTC).replace(microsecond=0)
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 @contextmanager
@@ -53,84 +86,61 @@ def output_lock(output: Path):
 class Store:
     def __init__(self, settings: Settings, readonly: bool = False):
         self.settings = settings
+        self.sessao = settings.session
+        self.path = settings.database
         self.readonly = readonly
-        session = settings.session
-        self.names = {
-            "files": session,
-            "sections": f"{session}_secoes",
-            "metadata": f"{session}_metadados",
-            "runs": f"{session}_execucoes",
-        }
-        self.client: AsyncMongoClient | None = None
-        self.db = None
+        self.connection: sqlite3.Connection | None = None
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=1024)
         self.writer: asyncio.Task | None = None
         self.failure: BaseException | None = None
 
-    def collection(self, name: str):
-        assert self.db is not None
-        return self.db[self.names[name]]
-
     async def __aenter__(self):
-        self.client = AsyncMongoClient(self.settings.mongo_uri, serverSelectionTimeoutMS=5000)
-        self.db = self.client[self.settings.mongo_db]
+        if self.readonly:
+            # Somente leitura: não cria o catálogo nem o esquema.
+            if not self.path.is_file():
+                raise DownloadError(f"Catálogo não encontrado: {self.path}")
+            return self
+
+        def initialize():
+            self.settings.output.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(self.path, check_same_thread=False)
+            try:
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version not in {0, 1}:
+                    raise DownloadError(f"Versão de esquema do catálogo não suportada: {version}")
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("PRAGMA busy_timeout = 30000")
+                connection.executescript(SCHEMA)
+                connection.commit()
+                return connection
+            except BaseException:
+                connection.close()
+                raise
+
         try:
-            await self.client.admin.command("ping")
-            if not self.readonly:
-                await self._indexes()
-        except PyMongoError as error:
-            await self.client.close()
-            raise DownloadError(
-                f"Não foi possível usar o MongoDB em {self.settings.mongo_uri}: {error}"
-            ) from error
-        if not self.readonly:
-            self.writer = asyncio.create_task(self._writer())
+            self.connection = await asyncio.to_thread(initialize)
+        except sqlite3.Error as error:
+            raise DownloadError(f"Não foi possível abrir {self.path}: {error}") from error
+        self.writer = asyncio.create_task(self._writer())
         return self
 
     async def __aexit__(self, *_):
         if self.writer:
             await self.queue.put(None)
             await self.writer
-        if self.client:
-            await self.client.close()
+        if self.connection:
+            await asyncio.to_thread(self.connection.close)
 
-    async def _indexes(self):
-        # O índice único é parcial para conviver com documentos históricos, sem 'hash'.
-        await self.collection("files").create_index(
-            [
-                ("uf", ASCENDING),
-                ("municipio", ASCENDING),
-                ("zona", ASCENDING),
-                ("secao", ASCENDING),
-                ("hash", ASCENDING),
-                ("arquivo", ASCENDING),
-            ],
-            unique=True,
-            partialFilterExpression={"hash": {"$exists": True}},
-            name="arquivo_unico",
-        )
-        await self.collection("files").create_index([("timestamp", ASCENDING)])
-        await self.collection("sections").create_index(
-            [
-                ("uf", ASCENDING),
-                ("municipio", ASCENDING),
-                ("zona", ASCENDING),
-                ("secao", ASCENDING),
-            ],
-            unique=True,
-            name="secao_unica",
-        )
-        await self.collection("metadata").create_index([("url", ASCENDING)], unique=True)
+    async def write(self, sql: str, params: tuple = (), *, rows: Iterable[tuple] | None = None):
+        """Enfileira um comando (ou um executemany, com ``rows``) e espera o commit do lote."""
+        many = rows is not None
+        await self.transaction([(sql, tuple(rows) if many else params, many)])
 
-    async def write(self, collection: str, operations: Iterable):
-        """Enfileira operações de escrita (UpdateOne, DeleteOne...) e espera o commit do lote."""
-        operations = list(operations)
-        if not operations:
-            return
+    async def transaction(self, statements: list[tuple[str, tuple, bool]]):
         if self.failure:
             raise self.failure
         future = asyncio.get_running_loop().create_future()
-        await self.queue.put((collection, operations, future))
+        await self.queue.put((statements, future))
         await asyncio.shield(future)
 
     async def _writer(self):
@@ -147,14 +157,21 @@ class Store:
                     stopping = True
                     break
                 batch.append(item)
+
+            def commit(batch=batch):
+                assert self.connection is not None
+                with self.connection:
+                    for statements, _ in batch:
+                        for sql, params, many in statements:
+                            if many:
+                                self.connection.executemany(sql, params)
+                            else:
+                                self.connection.execute(sql, params)
+
             try:
                 if self.failure:
                     raise self.failure
-                grouped: dict[str, list] = {}
-                for name, operations, _ in batch:
-                    grouped.setdefault(name, []).extend(operations)
-                for name, operations in grouped.items():
-                    await self.collection(name).bulk_write(operations, ordered=True)
+                await asyncio.to_thread(commit)
             except Exception as error:
                 self.failure = error
                 for *_, future in batch:
@@ -165,48 +182,47 @@ class Store:
                     if not future.done():
                         future.set_result(None)
 
-    async def find_one(self, collection: str, query: dict) -> dict | None:
-        return await self.collection(collection).find_one(query)
+    async def query(self, sql: str, params: tuple = ()) -> list[dict]:
+        def read():
+            with closing(sqlite3.connect(self.path)) as connection:
+                connection.row_factory = sqlite3.Row
+                return [dict(row) for row in connection.execute(sql, params)]
 
-    async def find(self, collection: str, query: dict, projection: dict | None = None) -> list:
-        return await self.collection(collection).find(query, projection).to_list()
+        return await asyncio.to_thread(read)
 
-    async def iterate(
-        self, collection: str, query: dict, projection: dict | None = None
+    async def pages(
+        self, table: str, where: str, params: tuple = (), batch_size: int = 512
     ) -> AsyncIterator[dict]:
-        cursor = self.collection(collection).find(query, projection, batch_size=512)
-        async for document in cursor:
-            yield document
-
-    async def count(self, collection: str, query: dict | None = None) -> int:
-        return await self.collection(collection).count_documents(query or {})
+        """Percorre ``table`` em páginas por ``id``, sem manter uma transação de leitura aberta."""
+        last_id = 0
+        while True:
+            rows = await self.query(
+                f"SELECT * FROM {table} WHERE ({where}) AND id > ? ORDER BY id LIMIT ?",
+                (*params, last_id, batch_size),
+            )
+            if not rows:
+                return
+            for row in rows:
+                yield row
+            last_id = rows[-1]["id"]
 
     async def summary(self, filters: Filters | None = None) -> dict:
-        query = filters.query() if filters else {}
-        sections = self.collection("sections")
-        files = self.collection("files")
-        cursor = await sections.aggregate(
-            [{"$match": query}, {"$group": {"_id": "$aux_status", "total": {"$sum": 1}}}]
+        where, params = (filters or Filters()).sql()
+        by_status = await self.query(
+            f"SELECT aux_status, COUNT(*) AS total FROM secoes "
+            f"WHERE sessao=? AND {where} GROUP BY aux_status",
+            (self.sessao, *params),
         )
-        by_status = await cursor.to_list()
-        cursor = await files.aggregate(
-            [
-                {"$match": {**query, "hash": {"$exists": True}}},
-                {
-                    "$group": {
-                        "_id": "$tipo",
-                        "arquivos": {"$sum": 1},
-                        "bytes": {"$sum": "$tamanho"},
-                        "invalidos": {"$sum": {"$cond": [{"$eq": ["$invalido", True]}, 1, 0]}},
-                    }
-                },
-            ]
+        by_type = await self.query(
+            f"SELECT tipo, COUNT(*) AS arquivos, COALESCE(SUM(tamanho), 0) AS bytes, "
+            f"COALESCE(SUM(invalido), 0) AS invalidos FROM arquivos "
+            f"WHERE sessao=? AND {where} GROUP BY tipo",
+            (self.sessao, *params),
         )
-        by_type = await cursor.to_list()
         return {
-            "secoes": {row["_id"]: row["total"] for row in by_status},
+            "secoes": {row["aux_status"]: row["total"] for row in by_status},
             "arquivos": {
-                row["_id"]: {
+                row["tipo"]: {
                     "total": row["arquivos"],
                     "bytes": row["bytes"],
                     "invalidos": row["invalidos"],

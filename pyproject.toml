@@ -5,10 +5,10 @@ build-backend = "hatchling.build"
 [project]
 name = "bu-scraper"
 version = "0.2.0"
-description = "Baixador retomável de Boletins de Urna (BUs) do TSE, com catálogo no MongoDB"
+description = "Baixador retomável de Boletins de Urna (BUs) do TSE, com catálogo SQLite"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["aiohttp>=3.11,<4", "pymongo>=4.13,<5"]
+dependencies = ["aiohttp>=3.11,<4"]
 
 [project.scripts]
 bu-scraper = "bu_scraper.cli:main"

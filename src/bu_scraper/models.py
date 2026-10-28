@@ -46,7 +46,7 @@ def state_code(value: str) -> str:
 
 
 def session_name(value: str) -> str:
-    """Nome da sessão: vira nome de coleção no Mongo e de diretório em disco."""
+    """Nome da sessão: identifica o conjunto de BUs no catálogo e a pasta em disco."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value or ""):
         raise DownloadError(
             "O nome da sessão deve ter até 64 caracteres (letras, números, '_' ou '-')"
@@ -82,19 +82,22 @@ class Filters:
             and (self.section is None or section == self.section)
         )
 
-    def query(self) -> dict:
-        """Filtro de documentos Mongo (campos em português das coleções de arquivos e seções)."""
-        query: dict = {}
+    def sql(self, prefix: str = "") -> tuple[str, tuple]:
+        """Cláusula WHERE (sem a palavra WHERE) sobre as colunas uf, municipio, zona e secao."""
+        clauses: list[str] = []
+        params: list[str] = []
         if self.states:
-            query["uf"] = {"$in": list(self.states)}
-        for field, value in (
+            clauses.append(f"{prefix}uf IN ({','.join('?' for _ in self.states)})")
+            params.extend(self.states)
+        for column, value in (
             ("municipio", self.municipality),
             ("zona", self.zone),
             ("secao", self.section),
         ):
             if value is not None:
-                query[field] = value
-        return query
+                clauses.append(f"{prefix}{column} = ?")
+                params.append(value)
+        return " AND ".join(clauses) or "1=1", tuple(params)
 
 
 @dataclass(frozen=True)
@@ -103,13 +106,15 @@ class Settings:
     session: str
     poll: str
     types: frozenset[str] = TIPOS_PADRAO
-    mongo_uri: str = "mongodb://localhost:27017/"
-    mongo_db: str = "bu"
     concurrency: int = 64
     rate_limit: float = 80
     base_url: str = "https://resultados.tse.jus.br"
     retries: int = 5
     timeout: float = 120
+
+    @property
+    def database(self) -> Path:
+        return self.output / "catalogo.sqlite3"
 
     def __post_init__(self):
         session_name(self.session)

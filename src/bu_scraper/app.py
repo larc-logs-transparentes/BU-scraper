@@ -6,13 +6,11 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import sqlite3
 import time
 from pathlib import Path
 
-from pymongo import UpdateOne
-from pymongo.errors import PyMongoError
-
-from .collector import Collector, decode_metadata
+from .collector import Collector, decode_metadata, dump_json
 from .models import DownloadError, Filters, Settings
 from .network import HTTPClient, finish_io
 from .store import Store, output_lock, utc_now
@@ -44,21 +42,23 @@ async def download(settings: Settings, filters: Filters) -> tuple[dict, int]:
     with output_lock(settings.output):
         async with Store(settings) as store, HTTPClient(settings) as client:
             collector = Collector(settings, filters, store, client)
-            runs = store.collection("runs")
             # Execuções anteriores sem fechamento foram encerradas abruptamente.
-            await runs.update_many(
-                {"status": "em_execucao"},
-                {"$set": {"status": "interrompida", "fim": utc_now()}},
+            await store.write(
+                "UPDATE execucoes SET status='interrompida',fim=? "
+                "WHERE sessao=? AND status='em_execucao'",
+                (utc_now(), settings.session),
             )
-            await runs.insert_one(
-                {
-                    "_id": collector.run_id,
-                    "inicio": utc_now(),
-                    "status": "em_execucao",
-                    "pleito": settings.poll,
-                    "tipos": sorted(settings.types),
-                    "filtros": collector.run_filters(),
-                }
+            await store.write(
+                "INSERT INTO execucoes(id,sessao,inicio,status,pleito,tipos,filtros) "
+                "VALUES (?,?,?,'em_execucao',?,?,?)",
+                (
+                    collector.run_id,
+                    settings.session,
+                    utc_now(),
+                    settings.poll,
+                    dump_json(sorted(settings.types)),
+                    dump_json(collector.run_filters()),
+                ),
             )
             progress = asyncio.create_task(report_progress(collector))
             status = "falhou"
@@ -97,9 +97,9 @@ async def download(settings: Settings, filters: Filters) -> tuple[dict, int]:
                     await progress
                 try:
                     await asyncio.shield(
-                        runs.update_one(
-                            {"_id": collector.run_id},
-                            {"$set": {"fim": utc_now(), "status": status, "detalhes": details}},
+                        store.write(
+                            "UPDATE execucoes SET fim=?,status=?,detalhes=? WHERE id=?",
+                            (utc_now(), status, dump_json(details), collector.run_id),
                         )
                     )
                 except Exception as error:
@@ -125,15 +125,13 @@ async def verify(settings: Settings, filters: Filters) -> tuple[dict, int]:
                 "verificados": 0,
                 "ausentes": 0,
                 "corrompidos": 0,
-                "sem_sha256": 0,
                 "erros": 0,
             }
             started = time.monotonic()
-            query = {**filters.query(), "hash": {"$exists": True}}
-            async for doc in store.iterate("files", query):
-                if not doc.get("sha256"):
-                    counts["sem_sha256"] += 1
-                    continue
+            where, params = filters.sql()
+            async for doc in store.pages(
+                "arquivos", f"sessao=? AND {where}", (settings.session, *params)
+            ):
                 path = output / doc["caminho_relativo"]
                 error = None
                 try:
@@ -150,44 +148,32 @@ async def verify(settings: Settings, filters: Filters) -> tuple[dict, int]:
                     LOG.error("Não foi possível verificar %s: %s", path, exc)
                 if error:
                     await store.write(
-                        "files",
-                        [
-                            UpdateOne(
-                                {"_id": doc["_id"]},
-                                {"$set": {"invalido": True, "ultimo_erro": error}},
-                            )
-                        ],
+                        "UPDATE arquivos SET invalido=1,ultimo_erro=? WHERE id=?",
+                        (error, doc["id"]),
                     )
-                elif doc.get("invalido"):
+                elif doc["invalido"]:
                     await store.write(
-                        "files",
-                        [
-                            UpdateOne(
-                                {"_id": doc["_id"]},
-                                {"$unset": {"invalido": "", "ultimo_erro": ""}},
-                            )
-                        ],
+                        "UPDATE arquivos SET invalido=0,ultimo_erro=NULL WHERE id=?",
+                        (doc["id"],),
                     )
                 counts["verificados"] += 1
                 if time.monotonic() - started >= 5:
                     LOG.info("Progresso da verificação: %s", counts)
                     started = time.monotonic()
-            problems = (
-                counts["ausentes"]
-                or counts["corrompidos"]
-                or counts["sem_sha256"]
-                or counts["erros"]
-            )
+            problems = counts["ausentes"] or counts["corrompidos"] or counts["erros"]
             return counts, int(bool(problems))
 
 
 async def status(settings: Settings, filters: Filters) -> dict:
-    # Somente leitura: não cria índices nem exige o lock exclusivo de escrita.
+    # Somente leitura: não cria o catálogo nem exige o lock exclusivo de escrita.
     async with Store(settings, readonly=True) as store:
         summary = await store.summary(filters)
-        latest = await store.find("runs", {}, {"detalhes": 0})
-        latest.sort(key=lambda run: run.get("inicio") or 0, reverse=True)
-        summary["ultima_execucao"] = latest[0] if latest else None
+        runs = await store.query(
+            "SELECT id,inicio,fim,status,pleito,tipos,filtros FROM execucoes "
+            "WHERE sessao=? ORDER BY inicio DESC, rowid DESC LIMIT 1",
+            (settings.session,),
+        )
+        summary["ultima_execucao"] = runs[0] if runs else None
         return summary
 
 
@@ -214,8 +200,8 @@ def describe_exception(error: BaseException) -> list[str]:
         return [message for inner in error.exceptions for message in describe_exception(inner)]
     if isinstance(error, OSError) and error.errno == 28:
         return ["Sem espaço em disco. Libere espaço e reexecute para retomar o trabalho."]
-    if isinstance(error, PyMongoError):
-        return [f"Erro do MongoDB: {error}"]
+    if isinstance(error, sqlite3.Error):
+        return [f"Erro no catálogo: {error}"]
     if isinstance(error, DownloadError):
         return [str(error)]
     return [str(error) or type(error).__name__]

@@ -31,15 +31,14 @@ def test_nome_de_sessao_invalido(nome):
         session_name(nome)
 
 
-def test_filtros_viram_consulta_mongo():
+def test_filtros_viram_clausula_sql():
     filters = Filters(states=("ac", "sp"), municipality="01120", zone="0008", section="0001")
-    assert filters.query() == {
-        "uf": {"$in": ["ac", "sp"]},
-        "municipio": "01120",
-        "zona": "0008",
-        "secao": "0001",
-    }
-    assert Filters().query() == {}
+    assert filters.sql() == (
+        "uf IN (?,?) AND municipio = ? AND zona = ? AND secao = ?",
+        ("ac", "sp", "01120", "0008", "0001"),
+    )
+    assert Filters().sql() == ("1=1", ())
+    assert Filters(zone="0008").sql("a.") == ("a.zona = ?", ("0008",))
     assert Filters(states=("ac",)).matches("ac", "1", "2", "3")
     assert not Filters(zone="0008").matches("ac", "01120", "0009", "0001")
 
@@ -79,13 +78,11 @@ async def test_cli_lista_pleitos(mirror, monkeypatch, capsys):
     assert saida[0]["eleicoes"] == ["6258", "6260"]
 
 
-async def test_cli_erro_de_mongo_indisponivel(tmp_path, monkeypatch, capsys):
+async def test_cli_status_sem_catalogo(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
-        sys,
-        "argv",
-        ["bu-scraper", "status", "--dir", "x", "--output", str(tmp_path),
-         "--mongo", "mongodb://127.0.0.1:1/"],
-    )  # fmt: skip
+        sys, "argv", ["bu-scraper", "status", "--dir", "x", "--output", str(tmp_path)]
+    )
     code = await asyncio.to_thread(main)
     assert code == 1
-    assert "MongoDB" in capsys.readouterr().err
+    assert "Catálogo não encontrado" in capsys.readouterr().err
+    assert not (tmp_path / "catalogo.sqlite3").exists()  # status não cria nada
