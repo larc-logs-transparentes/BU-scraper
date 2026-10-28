@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bu-scraper"
+version = "0.2.0"
+description = "Baixador retomável de Boletins de Urna (BUs) do TSE, com catálogo no MongoDB"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["aiohttp>=3.11,<4", "pymongo>=4.13,<5"]
+
+[project.scripts]
+bu-scraper = "bu_scraper.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2", "ruff>=0.9,<1"]
+scripts = ["requests>=2.32,<3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bu_scraper"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]

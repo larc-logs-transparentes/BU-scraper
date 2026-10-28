@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+.DS_Store
+dados/BUs
+dados/metadata
+dados/json_index
+dados.tar.gz
+mongo/dados.tar.gz*
