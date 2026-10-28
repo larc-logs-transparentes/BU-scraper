@@ -35,7 +35,7 @@ def read_bu_or_busa_files():
 # conecta com uma instancia de mongodb (configurada no docker-compose.yml por padrao na porta 8090)
 # portanto necessita que a instancia esteja rodando (`docker-compose up mongo`)
 def read_bu_or_busa_files_in_order():
-    client = pymongo.MongoClient("mongodb://localhost:8090/")
+    client = pymongo.MongoClient(os.getenv("MONGO_HOST", "mongodb://localhost:8090/"))
     db = client["bu"]
     collections = db.list_collection_names()
     print(f"Colecoes disponiveis: {collections}")
@@ -46,9 +46,16 @@ def read_bu_or_busa_files_in_order():
     collection = db[escolha]
     collection.create_index([("timestamp", pymongo.ASCENDING)])
 
-    cursor = collection.find({}, {"path": 1, "_id": 0}).sort("timestamp", 1)
+    # Ignora arquivos marcados como invalidos pelo 'verify' e tipos que nao sao BU (rdv, log, vota).
+    # Documentos antigos nao tem 'tipo' nem 'caminho_relativo'; $nin casa com campo ausente.
+    filtro = {"invalido": {"$ne": True}, "tipo": {"$nin": ["rdv", "log", "vota"]}}
+    cursor = collection.find(filtro, {"path": 1, "caminho_relativo": 1, "_id": 0}).sort("timestamp", 1)
 
-    files = ["." + doc["path"] for doc in cursor]
+    dados_dir = os.getenv("DADOS_DIR", "./dados")
+    files = [
+        os.path.join(dados_dir, doc["caminho_relativo"]) if doc.get("caminho_relativo") else "." + doc["path"]
+        for doc in cursor
+    ]
 
     return files
 
