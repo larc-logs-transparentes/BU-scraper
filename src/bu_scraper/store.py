@@ -51,8 +51,9 @@ def output_lock(output: Path):
 
 
 class Store:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, readonly: bool = False):
         self.settings = settings
+        self.readonly = readonly
         session = settings.session
         self.names = {
             "files": session,
@@ -75,13 +76,15 @@ class Store:
         self.db = self.client[self.settings.mongo_db]
         try:
             await self.client.admin.command("ping")
-            await self._indexes()
+            if not self.readonly:
+                await self._indexes()
         except PyMongoError as error:
             await self.client.close()
             raise DownloadError(
                 f"Não foi possível usar o MongoDB em {self.settings.mongo_uri}: {error}"
             ) from error
-        self.writer = asyncio.create_task(self._writer())
+        if not self.readonly:
+            self.writer = asyncio.create_task(self._writer())
         return self
 
     async def __aexit__(self, *_):
