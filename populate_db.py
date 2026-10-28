@@ -1,6 +1,8 @@
 import os
+import sqlite3
+from contextlib import closing
+
 import requests
-import pymongo
 
 BACKEND_URL = 'http://127.0.0.1:9090'
 
@@ -32,32 +34,30 @@ def read_bu_or_busa_files():
     return files
 
 # envia BUs na ordem em que foram recebidos pelo servidor do TSE
-# conecta com uma instancia de mongodb (configurada no docker-compose.yml por padrao na porta 8090)
-# portanto necessita que a instancia esteja rodando (`docker-compose up mongo`)
+# le o catalogo SQLite gerado pelo scraper (<DADOS_DIR>/catalogo.sqlite3, padrao ./dados)
 def read_bu_or_busa_files_in_order():
-    client = pymongo.MongoClient(os.getenv("MONGO_HOST", "mongodb://localhost:8090/"))
-    db = client["bu"]
-    collections = db.list_collection_names()
-    print(f"Colecoes disponiveis: {collections}")
-    escolha = input(f"Escolha uma colecao: ")
-    if escolha not in collections:
-        print("Colecao nao encontrada, nenhum BU enviado")
-        exit()
-    collection = db[escolha]
-    collection.create_index([("timestamp", pymongo.ASCENDING)])
-
-    # Ignora arquivos marcados como invalidos pelo 'verify' e tipos que nao sao BU (rdv, log, vota).
-    # Documentos antigos nao tem 'tipo' nem 'caminho_relativo'; $nin casa com campo ausente.
-    filtro = {"invalido": {"$ne": True}, "tipo": {"$nin": ["rdv", "log", "vota"]}}
-    cursor = collection.find(filtro, {"path": 1, "caminho_relativo": 1, "_id": 0}).sort("timestamp", 1)
-
     dados_dir = os.getenv("DADOS_DIR", "./dados")
-    files = [
-        os.path.join(dados_dir, doc["caminho_relativo"]) if doc.get("caminho_relativo") else "." + doc["path"]
-        for doc in cursor
-    ]
+    catalogo = os.path.join(dados_dir, "catalogo.sqlite3")
+    if not os.path.isfile(catalogo):
+        print(f"Catalogo nao encontrado: {catalogo}")
+        exit()
 
-    return files
+    with closing(sqlite3.connect(catalogo)) as conn:
+        sessoes = [row[0] for row in conn.execute("SELECT DISTINCT sessao FROM arquivos ORDER BY sessao")]
+        print(f"Sessoes disponiveis: {sessoes}")
+        escolha = input("Escolha uma sessao: ")
+        if escolha not in sessoes:
+            print("Sessao nao encontrada, nenhum BU enviado")
+            exit()
+
+        # ignora arquivos marcados como invalidos pelo 'verify' e tipos que nao sao BU (rdv, log, vota)
+        rows = conn.execute(
+            "SELECT caminho_relativo FROM arquivos "
+            "WHERE sessao = ? AND invalido = 0 AND tipo IN ('bu', 'busa') "
+            "ORDER BY timestamp, id",
+            (escolha,),
+        )
+        return [os.path.join(dados_dir, row[0]) for row in rows]
 
 def insert_list_bus_to_db():
     for file in read_bu_or_busa_files_in_order():

@@ -1,12 +1,11 @@
 # BU Scraper
 
-Baixa os Boletins de Urna (BUs) gerados pelas urnas eletrônicas durante uma eleição, conforme as [informações técnicas do TSE](https://www.tse.jus.br/eleicoes/informacoes-tecnicas-sobre-a-divulgacao-de-resultados), e registra cada arquivo no MongoDB.
+Baixa os Boletins de Urna (BUs) gerados pelas urnas eletrônicas durante uma eleição, conforme as [informações técnicas do TSE](https://www.tse.jus.br/eleicoes/informacoes-tecnicas-sobre-a-divulgacao-de-resultados), e registra cada arquivo em um catálogo SQLite local.
 
 O programa descobre os locais pelas configurações do TSE (`ele-c.json`, `cm`, `cs`) e obtém os nomes exatos dos arquivos em cada **arquivo auxiliar de seção** (`aux`). Ele não adivinha nomes de arquivos.
 
 ## Requisitos
 - [uv](https://docs.astral.sh/uv/) e Python 3.12 ou superior, **ou** Docker.
-- Um MongoDB acessível (o `docker-compose.yml` sobe um).
 
 ## Uso com uv
 
@@ -16,7 +15,7 @@ uv run bu-scraper pleitos                       # lista os pleitos publicados
 uv run bu-scraper download --dir minha_sessao --pleito 3221
 ```
 
-Por padrão usa `$DADOS_DIR` (ou `./dados`) para os arquivos e `$MONGO_HOST` (ou `mongodb://localhost:27017/`) para o banco. Ambos podem ser passados com `--output` e `--mongo`.
+Por padrão usa `$DADOS_DIR` (ou `./dados`) para os arquivos e para o catálogo (`catalogo.sqlite3`). O diretório pode ser passado com `--output`.
 
 Para testar com poucos BUs, filtre por local:
 
@@ -31,7 +30,7 @@ Os códigos de município são do TSE (não do IBGE); códigos numéricos curtos
 
 | Opção | Padrão | Descrição |
 |---|---|---|
-| `--dir` | (obrigatória) | Nome da sessão: vira o nome da coleção no Mongo e a pasta dos BUs |
+| `--dir` | (obrigatória) | Nome da sessão: identifica o conjunto de BUs no catálogo e a pasta dos BUs |
 | `--pleito` | (obrigatória) | Código do pleito (veja `pleitos`) |
 | `--tipos` | `bu,busa` | Tipos de arquivo: `bu`, `busa`, `rdv`, `log`, `vota` |
 | `--uf`, `--municipio`, `--zona`, `--secao` | todos | Filtros geográficos |
@@ -39,7 +38,7 @@ Os códigos de município são do TSE (não do IBGE); códigos numéricos curtos
 | `--rate-limit` | 80 | Requisições por segundo (máximo 100) |
 | `--retries`, `--timeout` | 5, 120 | Tentativas extras e timeout de leitura (s) |
 
-Reexecutar o mesmo comando **retoma** a coleta: as configurações são revalidadas (ETag), arquivos já baixados são pulados e as falhas são refeitas. Nada é duplicado no Mongo.
+Reexecutar o mesmo comando **retoma** a coleta: as configurações são revalidadas (ETag), arquivos já baixados são pulados e as falhas são refeitas. Nada é duplicado no catálogo.
 
 ### Outros comandos
 
@@ -60,7 +59,7 @@ docker-compose run scraper download --dir minha_sessao --pleito 3221
 
 Os arquivos ficam em `./dados` (ou em `$DADOS_HOST_DIR`). **Mudança de uso:** o comando agora tem subcomando (`download`), e a escolha do pleito não é mais interativa; use `pleitos` para listá-los.
 
-O build da imagem `mongo` baixa e descompacta os BUs das eleições municipais de 2024 (aprox. 2,8 GB) e pode demorar. Para usar apenas o scraper com um Mongo já existente, aponte `--mongo` para ele e rode sem o compose (`uv run`).
+O scraper não precisa de nenhum serviço além do container dele. Os serviços `mongo` e `mongosh` ficam no perfil `legado` e só servem para restaurar os dados das eleições municipais de 2024 (aprox. 2,8 GB, build demorado): `docker-compose --profile legado up mongo`. O scraper **não usa** esse Mongo.
 
 ## Limites e proteções
 - O TSE limita o acesso a **100 requisições por segundo por IP**; a CLI recusa valores maiores. Use um processo por IP.
@@ -79,25 +78,37 @@ dados/
 
 O diretório do **hash do recibo** evita que dois BUs com o mesmo nome e hashes diferentes (retransmissões) se sobrescrevam.
 
-No MongoDB (banco `bu`), para a sessão `<sessao>`:
+O catálogo é o arquivo `catalogo.sqlite3` no diretório de dados, com as tabelas (todas com a coluna `sessao`):
 
-| Coleção | Conteúdo |
+| Tabela | Conteúdo |
 |---|---|
-| `<sessao>` | Um documento por arquivo completo: `arquivo`, `path`, `url`, `timestamp`, `status` (formato histórico) e `pleito`, `uf`, `municipio`, `zona`, `secao`, `hash`, `tipo`, `tamanho`, `sha256`, `caminho_relativo`, `baixado_em` |
-| `<sessao>_secoes` | Estado de cada seção: `aux_status` (`disponivel`, `pendente`, `nao_publicado`, `agregada`, `falha`) |
-| `<sessao>_metadados` | Documentos de origem e ETags, para requisições condicionais |
-| `<sessao>_execucoes` | Histórico das execuções |
+| `arquivos` | Um registro por arquivo completo: `arquivo`, `path`, `url`, `timestamp` (recebimento no TSE), `status`, `pleito`, `uf`, `municipio`, `zona`, `secao`, `hash`, `tipo`, `tamanho`, `sha256`, `caminho_relativo`, `baixado_em`, `invalido` |
+| `secoes` | Estado de cada seção: `aux_status` (`disponivel`, `pendente`, `nao_publicado`, `agregada`, `falha`) |
+| `metadados` | Documentos de origem e ETags, para requisições condicionais |
+| `execucoes` | Histórico das execuções |
+
+Só há um escritor por vez (um lock no diretório impede dois processos), mas o catálogo pode ser lido durante a coleta (modo WAL).
 
 ## Populando o logserver
-`populate_db.py` envia os BUs, na ordem cronológica de recebimento, a um logserver local ([config](https://github.com/larc-logs-transparentes/config/tree/main)). Os metadados precisam estar no banco, o que o `download` faz. Ele ignora arquivos inválidos e tipos que não sejam BU.
+`populate_db.py` envia os BUs, na ordem cronológica de recebimento, a um logserver local ([config](https://github.com/larc-logs-transparentes/config/tree/main)). Ele lê o catálogo `<DADOS_DIR>/catalogo.sqlite3`, que o `download` preenche, e ignora arquivos inválidos e tipos que não sejam BU.
 
 ```bash
 uv sync --group scripts
 uv run --group scripts python populate_db.py
 ```
 
-## Mongosh
-`docker-compose run mongosh` abre um terminal no banco. `show collections` lista as sessões, e `db.<sessao>.find().sort({ timestamp: 1 })` ordena os BUs por recebimento. Para filtrar por estado: `db.<sessao>.find({ status: "Totalizado" }).sort({ timestamp: 1 })`.
+> **Atenção:** o script ainda reenvia todos os BUs da sessão a cada execução; não use para envios incrementais.
+
+## Consultando o catálogo
+Com o CLI `sqlite3` (ou qualquer cliente SQLite):
+
+```bash
+sqlite3 dados/catalogo.sqlite3 "SELECT sessao, tipo, COUNT(*) FROM arquivos GROUP BY sessao, tipo"
+sqlite3 dados/catalogo.sqlite3 \
+  "SELECT arquivo, timestamp, status FROM arquivos WHERE sessao='minha_sessao' ORDER BY timestamp LIMIT 10"
+```
+
+Para filtrar por estado de totalização: `... WHERE status = 'Totalizado' ORDER BY timestamp`.
 
 ## Comparando duas sessões
 `uv run python scripts/comparar_BUs.py <diretorio_1> <diretorio_2>` compara dois diretórios de BUs arquivo a arquivo.
@@ -111,4 +122,4 @@ uv run ruff check src tests
 uv run ruff format --check src tests
 ```
 
-Os testes usam um espelho HTTP local do TSE e um MongoDB real; sem MongoDB acessível, eles são pulados. Defina `BU_TEST_MONGO` (padrão `mongodb://localhost:27017/`) para apontar para outra instância.
+Os testes usam um espelho HTTP local do TSE e um catálogo SQLite temporário; não precisam de rede nem de serviços externos.

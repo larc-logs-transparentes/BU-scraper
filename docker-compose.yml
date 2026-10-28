@@ -1,5 +1,16 @@
 services:
+  scraper:
+    build:
+      context: .
+    environment:
+      - DADOS_DIR=/dados
+    volumes:
+      - ${DADOS_HOST_DIR:-./dados}:/dados
+
+  # Legado: restaura os dados das eleicoes municipais de 2024 (aprox. 2,8 GB) em um MongoDB.
+  # O scraper nao usa mais o Mongo. Para subir: docker-compose --profile legado up mongo
   mongo:
+    profiles: ["legado"]
     build:
       context: ./mongo
     restart: always
@@ -10,18 +21,8 @@ services:
       - configdb:/data/configdb
       - ./dados:/dados
 
-  scraper:
-    build:
-      context: .
-    depends_on:
-      - mongo
-    environment:
-      - MONGO_HOST=mongodb://mongo:27017/
-      - DADOS_DIR=/dados
-    volumes:
-      - ${DADOS_HOST_DIR:-./dados}:/dados
-
   mongosh:
+    profiles: ["legado"]
     build:
       context: ./mongosh
     depends_on:
