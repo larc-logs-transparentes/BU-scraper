@@ -69,7 +69,6 @@ LOG = logging.getLogger(__name__)
 UFS_PADRAO = (
     "ac al am ap ba ce df es go ma mg ms mt pa pb pe pi pr rj rn ro rr rs sc se sp to zz".split()
 )
-LOTE_SECOES = 2000
 ERROS_RECUPERAVEIS = (HTTPFailure, DownloadError, KeyError, TypeError, ValueError)
 
 
@@ -282,7 +281,6 @@ class Collector:
             raise DownloadError(
                 "A configuração de seções traz um identificador de pleito diferente"
             )
-        rows: list[tuple] = []
         for area in data["abr"]:
             state = state_code(area["cd"])
             if state != expected_state:
@@ -310,6 +308,8 @@ class Collector:
                                 f"Seção principal inválida em {state}/{code}/{zone_code}/{number}"
                             )
                         selected.add(principal)
+                    rows: list[tuple] = []
+                    pending: list[dict] = []
                     for number in sorted(selected):
                         section = sections[number]
                         principal = padded(section.get("nsp", number), 4)
@@ -352,13 +352,14 @@ class Collector:
                                 self.run_id,
                             )
                         )
-                        if len(rows) >= LOTE_SECOES:
-                            await self.store.write(SECAO_UPSERT, rows=rows)
-                            rows = []
                         if status == "pendente":
-                            yield {**record, "aux_url": aux_url}
-        if rows:
-            await self.store.write(SECAO_UPSERT, rows=rows)
+                            pending.append({**record, "aux_url": aux_url})
+                    # As seções precisam existir no catálogo antes de os workers atualizarem o
+                    # status delas: grava a zona inteira antes de entregar as pendentes.
+                    if rows:
+                        await self.store.write(SECAO_UPSERT, rows=rows)
+                    for record in pending:
+                        yield record
 
     # --- coleta ------------------------------------------------------------------------------
 

@@ -151,3 +151,38 @@ def test_lock_impede_dois_escritores(tmp_path):
     with output_lock(tmp_path), pytest.raises(DownloadError, match="Outro processo"):
         with output_lock(tmp_path):
             pass
+
+
+async def test_status_das_secoes_de_uma_zona_grande_nao_fica_pendente(tmp_path, mirror):
+    """Regressão: o status era atualizado antes de a seção existir no catálogo."""
+    zona = mirror.documents["/oficial/ele2026/custom-urns/config/ac/ac-p003221-cs.json"]["abr"][0][
+        "mu"
+    ][0]["zon"][0]
+    base = mirror.aux_path("ac").rsplit("/", 2)[0]
+    for numero in range(100, 350):
+        secao = f"{numero:04d}"
+        zona["sec"].append({"ns": secao, "da": "25/10/2026", "ha": "18:00:00"})
+        aux = f"{base}/{secao}/p003221-ac-m01120-z0008-s{secao}-aux.json"
+        nome = f"o03221ac01120{secao}-bu.dat"
+        mirror.documents[aux] = {
+            "f": "o",
+            "idg": "1",
+            "st": "Totalizada",
+            "hashes": [
+                {
+                    "hash": f"h{secao}",
+                    "dr": "25/10/2026",
+                    "hr": "18:00:00",
+                    "st": "Totalizado",
+                    "arq": [{"tp": "bu", "nm": nome}],
+                }
+            ],
+        }
+        mirror.documents[f"{base}/{secao}/h{secao}/{nome}"] = f"bu-{secao}".encode()
+    config = Settings(
+        tmp_path, "sessao", "3221", concurrency=64, rate_limit=100,
+        base_url=mirror.url, retries=0,
+    )  # fmt: skip
+    await download(config, Filters(states=("ac",)))
+    assert docs(tmp_path, "secoes", "aux_status='pendente'") == []
+    assert len(docs(tmp_path, "secoes", "aux_status='disponivel'")) == 251
