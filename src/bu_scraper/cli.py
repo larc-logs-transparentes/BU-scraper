@@ -35,7 +35,7 @@ def parser() -> argparse.ArgumentParser:
         if command == "pleitos":
             child.add_argument("--base-url", default="https://resultados.tse.jus.br")
             continue
-        child.add_argument("--dir", required=True, help="Nome da sessão (coleção e pasta dos BUs)")
+        child.add_argument("--dir", required=True, help="Nome da sessão (catálogo e pasta dos BUs)")
         child.add_argument(
             "--output",
             type=Path,

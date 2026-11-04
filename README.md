@@ -6,6 +6,7 @@ O programa descobre os locais pelas configurações do TSE (`ele-c.json`, `cm`, 
 
 ## Requisitos
 - [uv](https://docs.astral.sh/uv/) e Python 3.12 ou superior, **ou** Docker.
+- Opcional: o CLI `sqlite3`, para consultar o catálogo (há alternativa em Python abaixo).
 
 ## Uso com uv
 
@@ -17,14 +18,35 @@ uv run bu-scraper download --dir minha_sessao --pleito 3221
 
 Por padrão usa `$DADOS_DIR` (ou `./dados`) para os arquivos e para o catálogo (`catalogo.sqlite3`). O diretório pode ser passado com `--output`.
 
-Para testar com poucos BUs, filtre por local:
+### Pleito não é eleição
+O `--pleito` é o **dia de votação**, não o cargo. Cada pleito reúne várias eleições; por exemplo, o pleito `3221` (25/10/2026, 2º turno) contém a eleição `6258` (presidente) e a `6260` (governador). Usar um código de eleição em `--pleito` dá erro de "pleito não encontrado". O BU da urna traz todas as eleições da seção de uma vez, então não há escolha de cargo. `uv run bu-scraper pleitos` mostra os pleitos e suas eleições.
+
+### Testando com poucos BUs
+Sem filtro, o programa baixa o **Brasil inteiro**. Para testar, filtre por local (a zona abaixo tem 120 seções e leva poucos segundos):
 
 ```bash
 uv run bu-scraper download --dir teste --pleito 3221 \
   --uf ac --municipio 01457 --zona 0003
 ```
 
-Os códigos de município são do TSE (não do IBGE); códigos numéricos curtos recebem zeros à esquerda. Repita `--uf` para várias UFs. Seções agregadas também indexam e baixam a seção principal.
+Para uma única seção, acrescente `--secao 0168`. Os códigos de município são do TSE (**não** do IBGE); códigos numéricos curtos recebem zeros à esquerda. Repita `--uf` para várias UFs. Seções agregadas também indexam e baixam a seção principal.
+
+Para descobrir os códigos de município e zona de uma UF, consulte o arquivo de configuração dela, que lista `mu[].cd` (código), `nm` (nome) e `zon[].cd` (zonas):
+`https://resultados.tse.jus.br/oficial/<ciclo>/arquivo-urna/<pleito>/config/<uf>/<uf>-p<pleito com 6 dígitos>-cs.json`
+(ex.: `.../ele2026/arquivo-urna/3221/config/sc/sc-p003221-cs.json`).
+
+### Tipos de arquivo
+Por padrão só os BUs são baixados. Os outros tipos são bem maiores (medidos em 292 seções de Joinville/SC):
+
+| Tipo | O que é | Tamanho médio | Parte do volume |
+|---|---|---|---|
+| `bu` | Boletim de urna (resultado da seção) | ~1 KB | 0,4% |
+| `busa` | BU de seção agregada | não medido | — |
+| `rdv` | Registro digital do voto | ~3 KB | 1,1% |
+| `vota` | Assinaturas | ~63 KB | 24% |
+| `log` | Log de funcionamento da urna | ~195 KB | **73%** |
+
+`--tipos bu,rdv` custa pouco mais que só `bu`; `log` e `vota` é que pesam.
 
 ### Opções do `download`
 
@@ -38,7 +60,17 @@ Os códigos de município são do TSE (não do IBGE); códigos numéricos curtos
 | `--rate-limit` | 80 | Requisições por segundo (máximo 100) |
 | `--retries`, `--timeout` | 5, 120 | Tentativas extras e timeout de leitura (s) |
 
-Reexecutar o mesmo comando **retoma** a coleta: as configurações são revalidadas (ETag), arquivos já baixados são pulados e as falhas são refeitas. Nada é duplicado no catálogo.
+Reexecutar o mesmo comando **retoma** a coleta: as configurações são revalidadas (ETag), arquivos já baixados são pulados e as falhas são refeitas. Nada é duplicado no catálogo. Cada seção ainda custa uma requisição condicional (aux) para reconferir se há recibos novos, o que torna a reexecução rápida, mas não instantânea em coletas grandes.
+
+### Desempenho
+Medidas em uma conexão de ~30 Mbit/s (variam com a rede e o servidor do TSE):
+
+| Amostra | Requisições | Tempo |
+|---|---|---|
+| 120 seções, só BUs | 242 | ~4 s |
+| 292 seções, 4 tipos (77 MB) | 1.462 | 20 a 33 s |
+
+Projeção linear para as 499.248 seções do país: **~3,5 h só com BUs** (~1 milhão de requisições) e **~9 a 10 h com os 4 tipos** (~2,5 milhões de requisições e ~133 GB). É uma extrapolação de uma amostra, sem contar pausas por 403/429.
 
 ### Outros comandos
 
@@ -53,8 +85,8 @@ uv run bu-scraper verify --dir minha_sessao   # confere tamanho e SHA-256 dos ar
 
 ```bash
 docker-compose build
-docker-compose run scraper pleitos
-docker-compose run scraper download --dir minha_sessao --pleito 3221
+docker-compose run --rm scraper pleitos
+docker-compose run --rm scraper download --dir minha_sessao --pleito 3221
 ```
 
 Os arquivos ficam em `./dados` (ou em `$DADOS_HOST_DIR`). **Mudança de uso:** o comando agora tem subcomando (`download`), e a escolha do pleito não é mais interativa; use `pleitos` para listá-los.
@@ -76,7 +108,9 @@ dados/
   metadata/oficial/.../<nome>.<sha256>.json       # configurações de origem, versionadas por hash
 ```
 
-O diretório do **hash do recibo** evita que dois BUs com o mesmo nome e hashes diferentes (retransmissões) se sobrescrevam.
+Todos os tipos de uma seção ficam **na mesma pasta**, a do recibo, distinguidos pela extensão do arquivo: `...-bu.dat`, `...-rdv.dat`, `...-log.jez`, `...-vota.vsc`. Para listar, por exemplo, todos os logs: `find dados/BUs/minha_sessao -name '*-log.jez'`. O diretório do **hash do recibo** evita que dois BUs com o mesmo nome e hashes diferentes (retransmissões) se sobrescrevam; uma seção retransmitida tem uma pasta por recibo.
+
+O `dados/` é relativo à pasta onde você roda o comando (ou `$DADOS_DIR`). O caminho exato de cada arquivo está na coluna `path` do catálogo.
 
 O catálogo é o arquivo `catalogo.sqlite3` no diretório de dados, com as tabelas (todas com a coluna `sessao`):
 
@@ -97,7 +131,7 @@ uv sync --group scripts
 uv run --group scripts python populate_db.py
 ```
 
-> **Atenção:** o script ainda reenvia todos os BUs da sessão a cada execução; não use para envios incrementais.
+> **Atenção:** o script ainda **reenvia todos os BUs da sessão a cada execução** e não guarda o que já enviou; não o use para envios incrementais. O endereço do backend está fixo no código (`BACKEND_URL = http://127.0.0.1:9090`). Pelo código do backend (`fabricaLogServer_backEnd`), o endpoint `/bu/create` só aceita nomes terminando em `.bu` ou `.busa`, enquanto os arquivos do TSE terminam em `-bu.dat`; isso não foi testado contra um backend em execução e precisa ser conferido antes de usar.
 
 ## Consultando o catálogo
 Com o CLI `sqlite3` (ou qualquer cliente SQLite):
@@ -108,7 +142,11 @@ sqlite3 dados/catalogo.sqlite3 \
   "SELECT arquivo, timestamp, status FROM arquivos WHERE sessao='minha_sessao' ORDER BY timestamp LIMIT 10"
 ```
 
-Para filtrar por estado de totalização: `... WHERE status = 'Totalizado' ORDER BY timestamp`.
+Para filtrar por estado de totalização: `... WHERE status = 'Totalizado' ORDER BY timestamp`. Sem o CLI `sqlite3`, o mesmo em Python:
+
+```bash
+uv run python -c "import sqlite3; print(sqlite3.connect('dados/catalogo.sqlite3').execute('SELECT tipo, COUNT(*) FROM arquivos GROUP BY tipo').fetchall())"
+```
 
 ## Comparando duas sessões
 `uv run python scripts/comparar_BUs.py <diretorio_1> <diretorio_2>` compara dois diretórios de BUs arquivo a arquivo.
